@@ -25,7 +25,7 @@ function ensureShell() {
   app.innerHTML = `
     <div class="min-h-screen bg-stone-50">
       <div id="app-content"></div>
-      <div id="toast" class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 bg-stone-900 text-white text-sm rounded-md px-4 py-2 flex items-center gap-3"></div>
+      <div id="toast" role="status" class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 bg-stone-900 text-white text-sm rounded-md px-4 py-2 flex items-center gap-3"></div>
     </div>
   `;
   shellReady = true;
@@ -36,10 +36,9 @@ function render() {
   const content = document.querySelector('#app-content');
 
   const input = content.querySelector('#add-input');
-  const preserved =
-    document.activeElement === input
-      ? { value: input.value, selectionStart: input.selectionStart }
-      : null;
+  const draft = input?.value ?? '';
+  const focused =
+    document.activeElement === input ? { selectionStart: input.selectionStart } : null;
 
   content.innerHTML = `
     <header class="sticky top-0 bg-stone-50/90 backdrop-blur border-b border-stone-200 px-6 py-4">
@@ -83,43 +82,73 @@ function render() {
   `;
   bind();
 
-  if (preserved) {
-    const restored = content.querySelector('#add-input');
-    restored.value = preserved.value;
+  const restored = content.querySelector('#add-input');
+  restored.value = draft;
+  if (focused) {
     restored.focus();
-    restored.setSelectionRange(preserved.selectionStart, preserved.selectionStart);
+    restored.setSelectionRange(focused.selectionStart, focused.selectionStart);
   }
 }
 
 function bind() {
   const content = document.querySelector('#app-content');
 
-  content.querySelector('#add-form').addEventListener('submit', async (event) => {
+  content.querySelector('#add-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const input = content.querySelector('#add-input');
     const text = input.value.trim();
     if (!text) return;
     input.value = '';
-    await api.add({ text });
-    await refresh();
+    save(
+      () => api.add({ text }),
+      () => {
+        const draft = document.querySelector('#add-input');
+        if (!draft.value) draft.value = text;
+      },
+    );
   });
 
   content.querySelectorAll('li').forEach((row) => {
     const id = row.dataset.id;
 
-    row.querySelector('.toggle').addEventListener('change', async () => {
-      await api.toggle({ id });
-      await refresh();
+    row.querySelector('.toggle').addEventListener('change', () => {
+      save(() => api.toggle({ id }));
     });
 
-    row.querySelector('.remove').addEventListener('click', async () => {
+    row.querySelector('.remove').addEventListener('click', () => {
       const removed = items.find((item) => item.id === id);
       items = items.filter((item) => item.id !== id);
       render();
-      await api.remove({ id });
-      showUndoToast(removed);
+      save(async () => {
+        await api.remove({ id });
+        showUndoToast(removed);
+      });
     });
   });
+}
+
+// A failed save says so, then reloads the list so the page matches what was stored.
+function save(change, onFailure) {
+  change()
+    .catch(() => {
+      onFailure?.();
+      showMessage("Couldn't save that change. Try again.");
+    })
+    .then(reload);
+}
+
+let toastTimer;
+
+function showToast() {
+  const toast = document.querySelector('#toast');
+  toast.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add('hidden'), 6000);
+}
+
+function showMessage(text) {
+  document.querySelector('#toast').textContent = text;
+  showToast();
 }
 
 function showUndoToast(removedItem) {
@@ -128,18 +157,19 @@ function showUndoToast(removedItem) {
     <span>Removed</span>
     <button class="font-semibold underline" id="undo">Undo</button>
   `;
-  toast.classList.remove('hidden');
+  showToast();
 
-  toast.querySelector('#undo').addEventListener('click', async () => {
+  toast.querySelector('#undo').addEventListener('click', () => {
     toast.classList.add('hidden');
-    await api.restore({ item: removedItem });
-    await refresh();
+    save(() => api.restore({ item: removedItem }));
   });
-
-  setTimeout(() => toast.classList.add('hidden'), 6000);
 }
 
-void refresh();
+function reload() {
+  refresh().catch(() => showMessage("Couldn't load your latest data."));
+}
+
+reload();
 
 // Refresh from agent or peer changes without replacing the stable shell.
-window.charming.onStateChange?.(() => refresh());
+window.charming.onStateChange?.(reload);
