@@ -1,5 +1,29 @@
 # usecharming
 
+## 0.14.0
+
+### Minor Changes
+
+- [#8196](https://github.com/tambo-ai/charming/pull/8196) [`1d0738a`](https://github.com/tambo-ai/charming/commit/1d0738a429c9131a1c9d3736a5613b089194d650) Thanks [@michaelmagan](https://github.com/michaelmagan)! - Add a Rebuild button to App History for a revision marked Not live yet. It saves that revision's source again as a new revision through the normal build queue, shows the build while it runs, and shows the build's error if it fails.
+
+  Agents and the CLI can do the same with `POST /api/v1/apps/{appId}/revisions/{revision}/rebuild` (`rebuild-app-revision`), which needs only an `Idempotency-Key`. The revision list adds `rebuildable`, plus `build` (with its `error`) on a desired revision that is not live. A live revision answers `revision_already_live` (409), and one whose build is still running answers `app_build_in_progress` (409).
+
+  `SettingsListTable` in `@usecharming/ui` takes `renderRowDetail`, a full-width note row under an item that describes its row, and `stackedActions="top"`, which puts a stacked row's actions beside its row header.
+
+### Patch Changes
+
+- [#8139](https://github.com/tambo-ai/charming/pull/8139) [`b53a8f3`](https://github.com/tambo-ai/charming/commit/b53a8f3dd2f229ec0c883fd721e9efd268040e83) Thanks [@michaelmagan](https://github.com/michaelmagan)! - Track background state saves during `charming dev` shutdown. A queued save is covered by the final flush, and an active save participates in the drain. Guest writes that finish before the final snapshot mark it dirty during shutdown. An active guest can finish asset writes after its caller disconnects.
+
+- [#8251](https://github.com/tambo-ai/charming/pull/8251) [`0e8efcd`](https://github.com/tambo-ai/charming/commit/0e8efcdbc2e2e43b5c7cbdef974cbf4fd921a77a) Thanks [@michaelmagan](https://github.com/michaelmagan)! - The CRUD app template now shows "Couldn't save that change. Try again." when an add, toggle, remove, or undo fails, reloads the list so a failed remove brings the item back, and keeps typed text when an add fails.
+
+  A local build phase whose cleanup throws now fails instead of hanging. The viewer shell reports widget render and app load failures as trace events instead of unhandled rejections, and the bridge's WebMCP handler answers tool calls without returning a promise to the message listener.
+
+- [#8148](https://github.com/tambo-ai/charming/pull/8148) [`8340970`](https://github.com/tambo-ai/charming/commit/8340970c5c3c3e558af6c072a32babce362f4624) Thanks [@michaelmagan](https://github.com/michaelmagan)! - Run promo code operations, staff login, and share-link revocation through Effect. Let pending connector type refreshes finish during the `charming dev` shutdown grace period and interrupt outstanding refreshes when it expires.
+
+- [#8311](https://github.com/tambo-ai/charming/pull/8311) [`62f9ea5`](https://github.com/tambo-ai/charming/commit/62f9ea5ecbbe73d5c48f6da1937d1495bc874845) Thanks [@renovate](https://github.com/apps/renovate)! - Update dependency effect to v4.1.7
+
+- [#8328](https://github.com/tambo-ai/charming/pull/8328) [`9a7de0b`](https://github.com/tambo-ai/charming/commit/9a7de0b819745702bdabf3f8cee9d4f9915d4b78) Thanks [@renovate](https://github.com/apps/renovate)! - Update dependency @oclif/core to v5.1.15
+
 ## 0.13.1
 
 ### Patch Changes
