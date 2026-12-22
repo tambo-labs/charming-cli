@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { DEV_HOST_API_VERSION } from './dev.js';
 
@@ -34,7 +34,7 @@ const unavailable = await devHostUnavailable();
 if (unavailable) {
   console.warn(`Skipping the charming dev end-to-end tests: ${unavailable}.`);
 }
-const endToEnd = unavailable ? test.skip : test;
+const endToEnd = unavailable ? test.skip : test.concurrent;
 
 /** GET `path` with raw headers, which `fetch` would not let a test forge. */
 function rawGet(url: string, path: string, headers: Record<string, string>) {
@@ -107,6 +107,7 @@ async function typedApp(): Promise<{ cwd: string; env: NodeJS.ProcessEnv }> {
     join(cwd, 'app', 'routes', 'greet.ts'),
     "export default { op: 'greet', handler: async (): Promise<string> => 'hi' };",
   );
+  await writeFile(join(cwd, 'app', 'ui.js'), "document.querySelector('#app').textContent = 'hi';");
   return { cwd, env: { HOME: cwd, XDG_CONFIG_HOME: join(cwd, 'config'), CHARMING_TOKEN: '' } };
 }
 
@@ -608,52 +609,54 @@ async function cliCopy(bundle: string | undefined): Promise<string> {
   return copy;
 }
 
-test.each([
-  ['without a vendored dev host', undefined, 'dev_host_missing'],
-  [
-    'with a dev host from another release',
-    "export const DEV_HOST_API_VERSION = 0; export const DEV_APP_ID = 'x'; export function createDevHost() {}",
-    'dev_host_mismatch',
-  ],
-  [
-    'with a dev host from the release before reload on save',
-    "export const DEV_HOST_API_VERSION = 2; export const DEV_APP_ID = 'x'; export const DEV_PANEL_PATH = '/__dev'; export function createDevHost() {}",
-    'dev_host_mismatch',
-  ],
-  [
-    'with a dev host that lists no stream paths',
-    `export const DEV_HOST_API_VERSION = ${DEV_HOST_API_VERSION}; export const DEV_APP_ID = 'x'; export const DEV_PANEL_PATH = '/__dev'; export function createDevHost() {}`,
-    'dev_host_mismatch',
-  ],
-])('charming dev explains a CLI %s', async (_label, bundle, kind) => {
-  const copy = await cliCopy(bundle);
-  const child = spawn(process.execPath, [
-    join(copy, 'bin', 'run.js'),
-    'dev',
-    crudTemplate,
-    '--port',
-    '0',
-  ]);
-  let stderr = '';
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-  const exitCode = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+describe.concurrent('vendored dev host checks', () => {
+  test.each([
+    ['without a vendored dev host', undefined, 'dev_host_missing'],
+    [
+      'with a dev host from another release',
+      "export const DEV_HOST_API_VERSION = 0; export const DEV_APP_ID = 'x'; export function createDevHost() {}",
+      'dev_host_mismatch',
+    ],
+    [
+      'with a dev host from the release before reload on save',
+      "export const DEV_HOST_API_VERSION = 2; export const DEV_APP_ID = 'x'; export const DEV_PANEL_PATH = '/__dev'; export function createDevHost() {}",
+      'dev_host_mismatch',
+    ],
+    [
+      'with a dev host that lists no stream paths',
+      `export const DEV_HOST_API_VERSION = ${DEV_HOST_API_VERSION}; export const DEV_APP_ID = 'x'; export const DEV_PANEL_PATH = '/__dev'; export function createDevHost() {}`,
+      'dev_host_mismatch',
+    ],
+  ])('charming dev explains a CLI %s', async (_label, bundle, kind) => {
+    const copy = await cliCopy(bundle);
+    const child = spawn(process.execPath, [
+      join(copy, 'bin', 'run.js'),
+      'dev',
+      crudTemplate,
+      '--port',
+      '0',
+    ]);
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+    const exitCode = await new Promise<number | null>((resolve) => child.on('exit', resolve));
 
-  expect(exitCode).toBe(2);
-  expect(JSON.parse(stderr)).toMatchObject({ ok: false, error: { kind } });
-  expect(JSON.parse(stderr).error.message).toContain('upgrade the CLI');
-});
+    expect(exitCode).toBe(2);
+    expect(JSON.parse(stderr)).toMatchObject({ ok: false, error: { kind } });
+    expect(JSON.parse(stderr).error.message).toContain('upgrade the CLI');
+  });
 
-test('charming dev refuses --pull-data on a non-loopback --host before reaching Charming', async () => {
-  const cwd = await mkdtemp(join(tmpdir(), 'charming-dev-cli-'));
-  const dev = runDev(
-    ['00000000-0000-4000-8000-000000000001', '--pull-data', 'exportData', '--host', '0.0.0.0'],
-    cwd,
-  );
+  test('charming dev refuses --pull-data on a non-loopback --host before reaching Charming', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'charming-dev-cli-'));
+    const dev = runDev(
+      ['00000000-0000-4000-8000-000000000001', '--pull-data', 'exportData', '--host', '0.0.0.0'],
+      cwd,
+    );
 
-  expect(await dev.exited).toBe(2);
-  expect(JSON.parse(dev.output().stderr)).toMatchObject({
-    ok: false,
-    error: { kind: 'invalid_arguments' },
+    expect(await dev.exited).toBe(2);
+    expect(JSON.parse(dev.output().stderr)).toMatchObject({
+      ok: false,
+      error: { kind: 'invalid_arguments' },
+    });
   });
 });
 
@@ -750,9 +753,14 @@ endToEnd(
 
       expect(await listAfter(['--pull-data', 'list'])).toEqual({ ok: true, value: items });
       expect(existsSync(join(cwd, LIVE_APP_ID, '.charming-dev', 'state.json'))).toBe(true);
-      expect(await listAfter([])).toEqual({ ok: true, value: [] });
-      expect(await listAfter(['--out', LIVE_APP_ID])).toEqual({ ok: true, value: [] });
-      expect(await listAfter(['--state', 'seed.json'])).toEqual({ ok: true, value: seeded });
+      const [plain, withOut, withSeed] = await Promise.all([
+        listAfter([]),
+        listAfter(['--out', LIVE_APP_ID]),
+        listAfter(['--state', 'seed.json']),
+      ]);
+      expect(plain).toEqual({ ok: true, value: [] });
+      expect(withOut).toEqual({ ok: true, value: [] });
+      expect(withSeed).toEqual({ ok: true, value: seeded });
     });
   },
 );

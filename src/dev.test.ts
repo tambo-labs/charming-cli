@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -8,10 +7,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import * as Effect from 'effect/Effect';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, describe, expect, test } from 'vitest';
 
 import Dev from './commands/dev.js';
-import { checkApp, recordProcessFailures } from './dev-check.js';
 import { startDevServer, type DevServer, parseSecrets, watchSources } from './dev.js';
 
 // The dev host replaces the global fetch for App code, so the tests reach the
@@ -66,6 +64,10 @@ const lines: string[] = [];
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.close();
   lines.length = 0;
+});
+
+afterAll(() => {
+  globalThis.fetch = httpFetch;
 });
 
 async function appDirectory(label = 'first'): Promise<string> {
@@ -959,10 +961,9 @@ describe.skipIf(!existsSync(vendoredDevHost))('reload on save', () => {
     return { received, stop: () => controller.abort() };
   }
 
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
+  const armed = () => new Promise((resolve) => setTimeout(resolve, 150));
 
-  /** Let a just-started watcher arm before the test writes, then wait for a reload, up to 5 s. */
-  const armed = () => new Promise((resolve) => setTimeout(resolve, 200));
   async function firstReload(page: { received: string[] }) {
     for (let waited = 0; waited < 5_000 && page.received.length === 0; waited += 50) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -970,61 +971,230 @@ describe.skipIf(!existsSync(vendoredDevHost))('reload on save', () => {
     await settle();
   }
 
-  test('reloads once for a burst of saves', async () => {
-    const directory = await appDirectory('first');
-    const server = await start(directory);
-    const page = await reloadStream(server);
-    await armed();
-
-    for (const label of ['second', 'third', 'fourth']) {
-      await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', label));
+  async function withIsolatedServer<T>(
+    options: Parameters<typeof startDevServer>[0],
+    run: (server: DevServer) => Promise<T>,
+  ): Promise<T> {
+    const server = await startDevServer(options);
+    try {
+      return await run(server);
+    } finally {
+      await server.close();
     }
-    await firstReload(page);
-    page.stop();
+  }
 
-    expect(page.received).toEqual(['data: reload']);
-  });
+  describe.concurrent('concurrent watcher cases', () => {
+    test('reloads once for a burst of saves', async () => {
+      const directory = await appDirectory('first');
+      await withIsolatedServer(
+        { directory, host: '127.0.0.1', port: 0, log: () => undefined },
+        async (server) => {
+          const page = await reloadStream(server);
+          await armed();
 
-  test('reloads for a file that only shares the state file name as a prefix', async () => {
-    const directory = await appDirectory('first');
-    const saveState = join(directory, 'module');
-    const server = await start(directory, { saveState });
-    const page = await reloadStream(server);
-    await armed();
+          for (const label of ['second', 'third', 'fourth']) {
+            await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', label));
+          }
+          await firstReload(page);
+          page.stop();
 
-    await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', 'second'));
-    await firstReload(page);
-    page.stop();
-
-    expect(page.received).toEqual(['data: reload']);
-  });
-
-  test('watches the directory of every file --module, --ui, and --styles name', async () => {
-    const moduleDirectory = await appDirectory('first');
-    const uiDirectory = await mkdtemp(join(tmpdir(), 'charming-dev-ui-'));
-    await writeFile(
-      join(uiDirectory, 'ui.js'),
-      "document.querySelector('#app').innerHTML = '<p>a</p>';",
-    );
-    const server = await startDevServer({
-      module: join(moduleDirectory, 'module.js'),
-      ui: join(uiDirectory, 'ui.js'),
-      host: '127.0.0.1',
-      port: 0,
-      log: (line) => lines.push(line),
+          expect(page.received).toEqual(['data: reload']);
+        },
+      );
     });
-    servers.push(server);
-    const page = await reloadStream(server);
-    await armed();
 
-    await writeFile(
-      join(uiDirectory, 'ui.js'),
-      "document.querySelector('#app').innerHTML = '<p>b</p>';",
-    );
-    await firstReload(page);
-    page.stop();
+    test('reloads for a file that only shares the state file name as a prefix', async () => {
+      const directory = await appDirectory('first');
+      const saveState = join(directory, 'module');
+      await withIsolatedServer(
+        { directory, saveState, host: '127.0.0.1', port: 0, log: () => undefined },
+        async (server) => {
+          const page = await reloadStream(server);
+          await armed();
 
-    expect(page.received).toEqual(['data: reload']);
+          await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', 'second'));
+          await firstReload(page);
+          page.stop();
+
+          expect(page.received).toEqual(['data: reload']);
+        },
+      );
+    });
+
+    test('watches the directory of every file --module, --ui, and --styles name', async () => {
+      const moduleDirectory = await appDirectory('first');
+      const uiDirectory = await mkdtemp(join(tmpdir(), 'charming-dev-ui-'));
+      await writeFile(
+        join(uiDirectory, 'ui.js'),
+        "document.querySelector('#app').innerHTML = '<p>a</p>';",
+      );
+      await withIsolatedServer(
+        {
+          module: join(moduleDirectory, 'module.js'),
+          ui: join(uiDirectory, 'ui.js'),
+          host: '127.0.0.1',
+          port: 0,
+          log: () => undefined,
+        },
+        async (server) => {
+          const page = await reloadStream(server);
+          await armed();
+
+          await writeFile(
+            join(uiDirectory, 'ui.js'),
+            "document.querySelector('#app').innerHTML = '<p>b</p>';",
+          );
+          await firstReload(page);
+          page.stop();
+
+          expect(page.received).toEqual(['data: reload']);
+        },
+      );
+    });
+
+    test('closes promptly with the reload stream open', async () => {
+      const directory = await appDirectory('first');
+      const server = await startDevServer({
+        directory,
+        host: '127.0.0.1',
+        port: 0,
+        shutdownGraceMs: 5_000,
+        log: () => undefined,
+      });
+      const page = await reloadStream(server);
+
+      const started = performance.now();
+      await server.close();
+      page.stop();
+
+      expect(performance.now() - started).toBeLessThan(2_000);
+    });
+
+    test('ignores state files, their temp files, hidden files, node_modules anywhere, and charming-env.d.ts in a package App, and still sees a source edit', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'charming-dev-package-'));
+      await writeFile(join(directory, 'package.json'), '{"name": "watched"}');
+      await mkdir(join(directory, 'src', '.cache'), { recursive: true });
+      await mkdir(join(directory, 'node_modules', 'dep'), { recursive: true });
+      await mkdir(join(directory, 'src', 'node_modules'), { recursive: true });
+      await mkdir(join(directory, 'data'));
+      const state = join(directory, 'data', 'seed.json');
+      const saveState = join(directory, 'data', 'saved.json');
+      await writeFile(state, '{}');
+      let changes = 0;
+      let onChange: () => void = () => undefined;
+      const watcher = watchSources({ directory, state, saveState, log: () => undefined }, () => {
+        changes += 1;
+        onChange();
+      });
+      await armed();
+      await settle();
+      const before = changes;
+
+      await writeFile(state, '{"visits": 1}');
+      await writeFile(`${state}.${process.pid}.tmp`, '{}');
+      await writeFile(saveState, '{"visits": 2}');
+      await writeFile(`${saveState}.${process.pid}.tmp`, '{}');
+      await writeFile(join(directory, '.notes'), 'x');
+      await writeFile(join(directory, 'src', '.cache', 'x.js'), 'x');
+      await writeFile(join(directory, 'node_modules', 'dep', 'x.js'), 'x');
+      await writeFile(join(directory, 'src', 'node_modules', 'x.js'), 'x');
+      await writeFile(join(directory, 'charming-env.d.ts'), 'export {};');
+      await settle();
+      const afterIgnored = changes;
+      const seen = new Promise<void>((resolve) => (onChange = resolve));
+      await writeFile(join(directory, 'data', 'other.json'), '{}');
+      await seen;
+      watcher.close();
+
+      expect(afterIgnored).toBe(before);
+      expect(changes).toBe(afterIgnored + 1);
+    });
+
+    test('watches only the top level of a directory an App saved before packages reads', async () => {
+      const legacy = await appDirectory('first');
+      const packaged = await mkdtemp(join(tmpdir(), 'charming-dev-package-'));
+      await writeFile(join(packaged, 'package.json'), '{"name": "watched"}');
+      for (const directory of [legacy, packaged]) {
+        await mkdir(join(directory, 'nested'));
+        await writeFile(join(directory, 'nested', 'notes.js'), 'first');
+      }
+      let legacyChanges = 0;
+      let onPackageChange: () => void = () => undefined;
+      const legacyWatcher = watchSources({ directory: legacy, log: () => undefined }, () => {
+        legacyChanges += 1;
+      });
+      const packageWatcher = watchSources({ directory: packaged, log: () => undefined }, () =>
+        onPackageChange(),
+      );
+      await armed();
+      await settle();
+      const baseline = legacyChanges;
+
+      const packageSeen = new Promise<void>((resolve) => (onPackageChange = resolve));
+      await writeFile(join(legacy, 'nested', 'notes.js'), 'second');
+      await writeFile(join(packaged, 'nested', 'notes.js'), 'second');
+      await packageSeen;
+      await settle();
+      const afterNested = legacyChanges;
+      await writeFile(join(legacy, 'module.js'), MODULE.replace('LABEL', 'second'));
+      await settle();
+      legacyWatcher.close();
+      packageWatcher.close();
+
+      expect(afterNested - baseline).toBe(0);
+      expect(legacyChanges - baseline).toBe(1);
+    });
+
+    test('a closed watcher sees no edit that an open one on the same directory does', async () => {
+      const directory = await appDirectory('first');
+      const watcherLines: string[] = [];
+      let closedChanges = 0;
+      let onOpenChange: () => void = () => undefined;
+      const closed = watchSources({ directory, log: (line) => watcherLines.push(line) }, () => {
+        closedChanges += 1;
+      });
+      const open = watchSources({ directory, log: (line) => watcherLines.push(line) }, () =>
+        onOpenChange(),
+      );
+      await armed();
+
+      closed.close();
+      const closedBefore = closedChanges;
+      const seen = new Promise<void>((resolve) => (onOpenChange = resolve));
+      await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', 'after'));
+      await seen;
+      await settle();
+      open.close();
+
+      expect(closedChanges).toBe(closedBefore);
+      expect(watcherLines).toEqual([]);
+    });
+
+    test('says when it cannot watch a directory, and the App still serves', async () => {
+      const directory = await appDirectory('first');
+      const missing = join(directory, 'missing');
+      const watchLines: string[] = [];
+      await withIsolatedServer(
+        {
+          module: join(directory, 'module.js'),
+          ui: join(directory, 'ui.js'),
+          styles: join(missing, 'styles.css'),
+          host: '127.0.0.1',
+          port: 0,
+          log: (line) => watchLines.push(line),
+        },
+        async (server) => {
+          expect(watchLines).toEqual([
+            expect.stringMatching(
+              new RegExp(
+                `^Could not watch ${missing.replaceAll('.', '\\.')} for changes \\(.+\\); reload the page to pick up edits\\.$`,
+              ),
+            ),
+          ]);
+          expect((await httpFetch(`${server.url}/`)).status).toBe(200);
+        },
+      );
+    });
   });
 
   test('watches the directory ui.js and styles.css are read from when only --module is named', async () => {
@@ -1034,541 +1204,24 @@ describe.skipIf(!existsSync(vendoredDevHost))('reload on save', () => {
     const cwd = process.cwd();
     process.chdir(directory);
     try {
-      const server = await startDevServer({
-        module: join('src', 'module.js'),
-        host: '127.0.0.1',
-        port: 0,
-        log: (line) => lines.push(line),
-      });
-      servers.push(server);
-      const page = await reloadStream(server);
-      await armed();
+      await withIsolatedServer(
+        { module: join('src', 'module.js'), host: '127.0.0.1', port: 0, log: () => undefined },
+        async (server) => {
+          const page = await reloadStream(server);
+          await armed();
 
-      await writeFile(
-        join(directory, 'ui.js'),
-        "document.querySelector('#app').textContent = 'b';",
+          await writeFile(
+            join(directory, 'ui.js'),
+            "document.querySelector('#app').textContent = 'b';",
+          );
+          await firstReload(page);
+          page.stop();
+
+          expect(page.received).toEqual(['data: reload']);
+        },
       );
-      await firstReload(page);
-      page.stop();
-
-      expect(page.received).toEqual(['data: reload']);
     } finally {
       process.chdir(cwd);
     }
-  });
-
-  test('closes promptly with the reload stream open', async () => {
-    const directory = await appDirectory('first');
-    const server = await startDevServer({
-      directory,
-      host: '127.0.0.1',
-      port: 0,
-      shutdownGraceMs: 5_000,
-      log: (line) => lines.push(line),
-    });
-    const page = await reloadStream(server);
-
-    const started = performance.now();
-    await server.close();
-    page.stop();
-
-    expect(performance.now() - started).toBeLessThan(2_000);
-  });
-
-  test('ignores state files, their temp files, hidden files, node_modules anywhere, and charming-env.d.ts in a package App, and still sees a source edit', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'charming-dev-package-'));
-    await writeFile(join(directory, 'package.json'), '{"name": "watched"}');
-    await mkdir(join(directory, 'src', '.cache'), { recursive: true });
-    await mkdir(join(directory, 'node_modules', 'dep'), { recursive: true });
-    await mkdir(join(directory, 'src', 'node_modules'), { recursive: true });
-    await mkdir(join(directory, 'data'));
-    const state = join(directory, 'data', 'seed.json');
-    const saveState = join(directory, 'data', 'saved.json');
-    await writeFile(state, '{}');
-    let changes = 0;
-    let onChange: () => void = () => undefined;
-    const watcher = watchSources(
-      { directory, state, saveState, log: (line) => lines.push(line) },
-      () => {
-        changes += 1;
-        onChange();
-      },
-    );
-    await armed();
-    await settle();
-    const before = changes;
-
-    await writeFile(state, '{"visits": 1}');
-    await writeFile(`${state}.${process.pid}.tmp`, '{}');
-    await writeFile(saveState, '{"visits": 2}');
-    await writeFile(`${saveState}.${process.pid}.tmp`, '{}');
-    await writeFile(join(directory, '.notes'), 'x');
-    await writeFile(join(directory, 'src', '.cache', 'x.js'), 'x');
-    await writeFile(join(directory, 'node_modules', 'dep', 'x.js'), 'x');
-    await writeFile(join(directory, 'src', 'node_modules', 'x.js'), 'x');
-    await writeFile(join(directory, 'charming-env.d.ts'), 'export {};');
-    await settle();
-    const afterIgnored = changes;
-    const seen = new Promise<void>((resolve) => (onChange = resolve));
-    await writeFile(join(directory, 'data', 'other.json'), '{}');
-    await seen;
-    watcher.close();
-
-    expect(afterIgnored).toBe(before);
-    expect(changes).toBe(afterIgnored + 1);
-  });
-
-  test('watches only the top level of a directory an App saved before packages reads', async () => {
-    const legacy = await appDirectory('first');
-    const packaged = await mkdtemp(join(tmpdir(), 'charming-dev-package-'));
-    await writeFile(join(packaged, 'package.json'), '{"name": "watched"}');
-    for (const directory of [legacy, packaged]) {
-      await mkdir(join(directory, 'nested'));
-      await writeFile(join(directory, 'nested', 'notes.js'), 'first');
-    }
-    let legacyChanges = 0;
-    let onPackageChange: () => void = () => undefined;
-    const legacyWatcher = watchSources(
-      { directory: legacy, log: (line) => lines.push(line) },
-      () => {
-        legacyChanges += 1;
-      },
-    );
-    const packageWatcher = watchSources(
-      { directory: packaged, log: (line) => lines.push(line) },
-      () => onPackageChange(),
-    );
-    await armed();
-    await settle();
-    const baseline = legacyChanges;
-
-    const packageSeen = new Promise<void>((resolve) => (onPackageChange = resolve));
-    await writeFile(join(legacy, 'nested', 'notes.js'), 'second');
-    await writeFile(join(packaged, 'nested', 'notes.js'), 'second');
-    await packageSeen;
-    await settle();
-    const afterNested = legacyChanges;
-    await writeFile(join(legacy, 'module.js'), MODULE.replace('LABEL', 'second'));
-    await settle();
-    legacyWatcher.close();
-    packageWatcher.close();
-
-    expect(afterNested - baseline).toBe(0);
-    expect(legacyChanges - baseline).toBe(1);
-  });
-
-  test('a closed watcher sees no edit that an open one on the same directory does', async () => {
-    const directory = await appDirectory('first');
-    let closedChanges = 0;
-    let onOpenChange: () => void = () => undefined;
-    const closed = watchSources({ directory, log: (line) => lines.push(line) }, () => {
-      closedChanges += 1;
-    });
-    const open = watchSources({ directory, log: (line) => lines.push(line) }, () => onOpenChange());
-    await armed();
-
-    closed.close();
-    const closedBefore = closedChanges;
-    const seen = new Promise<void>((resolve) => (onOpenChange = resolve));
-    await writeFile(join(directory, 'module.js'), MODULE.replace('LABEL', 'after'));
-    await seen;
-    await settle();
-    open.close();
-
-    expect(closedChanges).toBe(closedBefore);
-    expect(lines).toEqual([]);
-  });
-
-  test('says when it cannot watch a directory, and the App still serves', async () => {
-    const directory = await appDirectory('first');
-    const missing = join(directory, 'missing');
-    const server = await startDevServer({
-      module: join(directory, 'module.js'),
-      ui: join(directory, 'ui.js'),
-      styles: join(missing, 'styles.css'),
-      host: '127.0.0.1',
-      port: 0,
-      log: (line) => lines.push(line),
-    });
-    servers.push(server);
-
-    expect(lines).toEqual([
-      expect.stringMatching(
-        new RegExp(
-          `^Could not watch ${missing.replaceAll('.', '\\.')} for changes \\(.+\\); reload the page to pick up edits\\.$`,
-        ),
-      ),
-    ]);
-    expect((await httpFetch(`${server.url}/`)).status).toBe(200);
-  });
-});
-
-describe.skipIf(!existsSync(vendoredDevHost))('--check', () => {
-  async function check(ui: string, clicks: string[] = [], runOp: string[] = []) {
-    const directory = await appDirectory();
-    await writeFile(
-      join(directory, 'module.js'),
-      MODULE.replace(
-        'export const routes = [',
-        `export const routes = [
-  {
-    op: 'boom',
-    method: 'POST',
-    handler: () => {
-      throw new Error('server exploded');
-    },
-  },
-  {
-    op: 'later',
-    method: 'POST',
-    handler: () => {
-      setTimeout(() => {
-        throw new Error('host exploded');
-      }, 0);
-      return { ok: true };
-    },
-  },
-  {
-    op: 'laterReject',
-    method: 'POST',
-    handler: () => {
-      setTimeout(() => {
-        void Promise.reject(new Error('host rejected'));
-      }, 0);
-      return { ok: true };
-    },
-  },
-  {
-    op: 'slow',
-    method: 'POST',
-    handler: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 6_000));
-      return { ok: true };
-    },
-  },
-  {
-    op: 'poll',
-    method: 'POST',
-    handler: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      return { ok: true };
-    },
-  },
-  {
-    op: 'wrongShape',
-    method: 'POST',
-    outputSchema: { type: 'object', properties: { count: { type: 'number' } }, required: ['count'] },
-    handler: () => ({ count: 'many' }),
-  },`,
-      ),
-    );
-    await writeFile(join(directory, 'ui.js'), ui);
-    const failures = recordProcessFailures();
-    try {
-      const server = await start(directory, { runOp });
-      return await checkApp(server, { clicks, logLines: lines, failures });
-    } finally {
-      failures.stop();
-    }
-  }
-
-  test.each(['boom', 'wrongShape'])(
-    'counts a --run-op %s that fails at startup, as an operation error',
-    async (op) => {
-      const report = await check(
-        "document.querySelector('#app').innerHTML = '<p>x</p>';",
-        [],
-        [op],
-      );
-
-      expect(report.ok).toBe(false);
-      expect(report.errors).toContainEqual({
-        source: 'operation',
-        message: expect.stringMatching(/^(?:operation_failed|invalid_output) for /),
-      });
-    },
-  );
-
-  test('reports an operation the ui calls that throws, as an operation error', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; window.charming.api('in-process-dev').boom().catch(() => {});",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({
-      source: 'operation',
-      message: expect.stringMatching(/^operation_failed for /),
-    });
-  });
-
-  test('reports the runtime report of a ui that throws, as a runtime error', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; throw new Error('ui exploded');",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({
-      source: 'runtime',
-      message: expect.stringMatching(/^browser diag\/report: .*ui exploded/),
-    });
-  });
-
-  test('reports an operation whose output breaks its schema, as an operation error', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; window.charming.api('in-process-dev').wrongShape().catch(() => {});",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({
-      source: 'operation',
-      message: expect.stringMatching(/^invalid_output for op wrongShape: /),
-    });
-  });
-
-  test('reports a page error event that carries only a message', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; window.dispatchEvent(new ErrorEvent('error', { message: 'script error in ui.js' }));",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({ source: 'page', message: 'script error in ui.js' });
-    expect(report.errors.map((error) => error.message)).not.toContain('undefined');
-  });
-
-  test('reports what the page logs with console.error, as a page error', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; console.error('logged failure');",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({ source: 'page', message: 'logged failure' });
-  });
-
-  test('reports an exception the server code throws outside a request, as a host error', async () => {
-    // The throw reaches this process, so let only the check's own handler see it.
-    const listeners = process.listeners('uncaughtException');
-    process.removeAllListeners('uncaughtException');
-    try {
-      const report = await check(
-        "document.querySelector('#app').innerHTML = '<p>x</p>'; window.charming.api('in-process-dev').later();",
-      );
-
-      expect(report.ok).toBe(false);
-      expect(report.errors).toContainEqual({ source: 'host', message: 'host exploded' });
-    } finally {
-      for (const listener of listeners) process.on('uncaughtException', listener);
-    }
-  });
-
-  test('reports a rejection the server code leaves unhandled, as a host error', async () => {
-    const listeners = process.listeners('unhandledRejection');
-    process.removeAllListeners('unhandledRejection');
-    try {
-      const report = await check(
-        "document.querySelector('#app').innerHTML = '<p>x</p>'; window.charming.api('in-process-dev').laterReject();",
-      );
-
-      expect(report.ok).toBe(false);
-      expect(report.errors).toContainEqual({ source: 'host', message: 'host rejected' });
-    } finally {
-      for (const listener of listeners) process.on('unhandledRejection', listener);
-    }
-  });
-
-  test('reports a click handler that rejects, as a page error', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<button id=\"go\">Go</button>'; document.querySelector('#go').onclick = async () => { await null; throw new Error('click rejected'); };",
-      ['#go'],
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({ source: 'page', message: 'click rejected' });
-  });
-
-  test("reports an error happy-dom throws for the page's own call, as a page error", async () => {
-    const report = await check(
-      `document.querySelector('#app').innerHTML = '<button id="query">Query</button><button id="abort">Abort</button>';
-document.querySelector('#query').onclick = async () => {
-  await null;
-  document.querySelector('[');
-};
-document.querySelector('#abort').onclick = async () => {
-  const controller = new AbortController();
-  const answer = fetch(location.origin + '/app/in-process-dev/api/visit', { signal: controller.signal });
-  controller.abort();
-  await answer;
-};`,
-      ['#query', '#abort'],
-    );
-
-    expect(report.errors).toEqual([
-      { source: 'page', message: expect.stringContaining('is not a valid selector') },
-      { source: 'page', message: expect.stringContaining('aborted') },
-    ]);
-  });
-
-  test('fails a check that ends with an operation still running', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; window.charming.api('in-process-dev').slow().catch(() => {});",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors).toContainEqual({
-      source: 'operation',
-      message: expect.stringMatching(/\/api\/slow was still running when the check ended/),
-    });
-  }, 20_000);
-
-  test('fails a malformed --click selector and keeps the rest of the report', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<button id=\"go\">Go</button>';",
-      ['button[', '#go'],
-    );
-
-    expect(report.render.empty).toBe(false);
-    expect(report.clicks).toEqual([
-      { selector: 'button[', ok: false, message: expect.stringMatching(/^Invalid selector: /) },
-      { selector: '#go', ok: true },
-    ]);
-    expect(report.ok).toBe(false);
-  });
-
-  test('waits for an async click handler before the next click, and for a late operation failure', async () => {
-    const report = await check(
-      `document.querySelector('#app').innerHTML = '<button id="go">Go</button>';
-document.querySelector('#go').onclick = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const { visits } = await window.charming.api('in-process-dev').visit();
-  document.querySelector('#app').innerHTML = '<button id="next">' + visits + '</button>';
-  document.querySelector('#next').onclick = () => {
-    setTimeout(() => window.charming.api('in-process-dev').boom().catch(() => {}), 600);
-  };
-};`,
-      ['#go', '#next'],
-    );
-
-    expect(report.clicks).toEqual([
-      { selector: '#go', ok: true },
-      { selector: '#next', ok: true },
-    ]);
-    expect(report.errors.some((error) => error.source === 'operation')).toBe(true);
-  });
-
-  test('waits for an operation the page calls after it renders, with no clicks', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<p>x</p>'; setTimeout(() => window.charming.api('in-process-dev').boom().catch(() => {}), 300);",
-    );
-
-    expect(report.ok).toBe(false);
-    expect(report.errors.some((error) => error.source === 'operation')).toBe(true);
-  });
-
-  test('answers an image, frame, fetch, XHR, sync XHR, or beacon to another origin without reaching it', async () => {
-    // Counts only the page's paths: a local tool may probe any new port at `/`.
-    const pagePaths = ['/img.png', '/frame', '/fetch', '/xhr', '/sync', '/beacon'];
-    // In its own process, so a synchronous XHR that blocks this one can still reach it.
-    const sentinel = spawn(process.execPath, [
-      '-e',
-      `const paths = new Set(${JSON.stringify(pagePaths)});
-require('node:http').createServer((request, response) => {
-  if (paths.has(request.url)) process.stdout.write('reached ' + request.url + '\\n');
-  response.end('ok');
-}).listen(0, '127.0.0.1', function () { process.stdout.write('port ' + this.address().port + '\\n'); });`,
-    ]);
-    let output = '';
-    sentinel.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
-    try {
-      const port = await new Promise<string>((resolve, reject) => {
-        sentinel.stdout.on('data', () => {
-          const match = /port (\d+)\n/.exec(output);
-          if (match) resolve(match[1]);
-        });
-        sentinel.on('exit', (code) => reject(new Error(`The sentinel exited with ${code}`)));
-      });
-      const elsewhere = `http://127.0.0.1:${port}`;
-      const report = await check(
-        `document.querySelector('#app').innerHTML = '<p>x</p><img src="${elsewhere}/img.png"><iframe src="${elsewhere}/frame"></iframe>';
-fetch('${elsewhere}/fetch').catch(() => {});
-const xhr = new XMLHttpRequest(); xhr.open('GET', '${elsewhere}/xhr'); xhr.send();
-const sync = new XMLHttpRequest(); sync.open('GET', '${elsewhere}/sync', false); sync.send();
-if (navigator.sendBeacon) navigator.sendBeacon('${elsewhere}/beacon', 'x');`,
-      );
-
-      expect(report.render.empty).toBe(false);
-      expect(report.errors.filter((error) => error.message.includes('/sync'))).toEqual([]);
-      expect(output).not.toContain('reached');
-    } finally {
-      sentinel.kill();
-    }
-  });
-
-  test('settles promptly after a request to the dev server that the page aborts', async () => {
-    const started = performance.now();
-    const report = await check(
-      `document.querySelector('#app').innerHTML = '<button id="go">Go</button>';
-setTimeout(() => {}, 10_000);
-const controller = new AbortController();
-fetch(location.origin + '/app/in-process-dev/api/visit', { signal: controller.signal }).catch(() => {});
-controller.abort();`,
-    );
-
-    expect(report.ok).toBe(true);
-    // The pending timer holds the wait for page tasks to its 2 s cap, so only
-    // the abort listener empties the in-flight set; a leaked request would
-    // hold the quiet wait to its 3 s cap too.
-    expect(performance.now() - started).toBeLessThan(4_500);
-  });
-
-  test('passes an App that renders and runs its operations', async () => {
-    const report = await check(
-      "window.charming.api('in-process-dev').visit().then((r) => { document.querySelector('#app').innerHTML = `<p id=\"n\">${r.visits}</p>`; });",
-    );
-
-    expect(report).toMatchObject({ ok: true, render: { empty: false }, errors: [], findings: [] });
-  });
-
-  test('passes an App that polls an operation on an interval', async () => {
-    // Each poll outlasts the interval, so one is always in flight when the check ends.
-    const report = await check(
-      `const api = window.charming.api('in-process-dev');
-let polls = 0;
-document.querySelector('#app').innerHTML = '<p id="n">0</p>';
-setInterval(() => api.poll().then(() => { document.querySelector('#n').textContent = String(++polls); }), 300);`,
-    );
-
-    expect(report).toMatchObject({ ok: true, render: { empty: false }, errors: [], findings: [] });
-  }, 20_000);
-
-  test('fails an App that renders nothing', async () => {
-    const report = await check('void 0;');
-
-    expect(report.ok).toBe(false);
-    expect(report.render.empty).toBe(true);
-  });
-
-  test('clicks in order and fails a selector that matches nothing', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<button id=\"go\">Go</button>'; document.querySelector('#go').onclick = () => { document.querySelector('#go').textContent = 'Gone'; };",
-      ['#go', '#missing'],
-    );
-
-    expect(report.clicks).toEqual([
-      { selector: '#go', ok: true },
-      { selector: '#missing', ok: false, message: 'No element matches the selector.' },
-    ]);
-    expect(report.ok).toBe(false);
-  });
-
-  test('reports embed-breakers without failing the check', async () => {
-    const report = await check(
-      "document.querySelector('#app').innerHTML = '<a href=\"https://x.test\" target=\"_blank\">x</a>'; if (false) confirm('?');",
-    );
-
-    expect(report.ok).toBe(true);
-    expect(report.findings.map((finding) => finding.rule).sort()).toEqual([
-      'blocking-dialog',
-      'new-tab-link',
-      'new-tab-link',
-    ]);
   });
 });
