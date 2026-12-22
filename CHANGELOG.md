@@ -1,5 +1,13 @@
 # usecharming
 
+## 0.14.1
+
+### Patch Changes
+
+- [#8356](https://github.com/tambo-ai/charming/pull/8356) [`b531f55`](https://github.com/tambo-ai/charming/commit/b531f55244bbef552660502bc1d126a83f373b7c) Thanks [@renovate](https://github.com/apps/renovate)! - Update dependency @oclif/core to v5.1.17
+
+- [#8417](https://github.com/tambo-ai/charming/pull/8417) [`b3875e9`](https://github.com/tambo-ai/charming/commit/b3875e9d3d89dafc826b39130a9facdf1938d3cc) Thanks [@renovate](https://github.com/apps/renovate)! - Update dependency @oclif/core to v5.1.18
+
 ## 0.14.0
 
 ### Minor Changes
